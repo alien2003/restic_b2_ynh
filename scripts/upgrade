@@ -10,9 +10,20 @@ ynh_script_progression "Stopping $app's systemd service..."
 
 if grep "${app}.timer" /etc/yunohost/services.yml > /dev/null ; then
     yunohost service remove $app.timer
-    ynh_systemctl --action="stop"
-    ynh_systemctl --service="$app.timer" --action="disable"
 fi
+# Old installs never registered the timer as a YunoHost service: stop the
+# timers in any case, so no backup starts (or keeps running) while files
+# are being replaced.
+for suffix in "${systemd_services_suffixes[@]}"; do
+    if [ -f "/etc/systemd/system/$app$suffix.timer" ]; then
+        systemctl stop "$app$suffix.timer" || true
+        systemctl disable --quiet "$app$suffix.timer" || true
+    fi
+    if systemctl is-active --quiet "$app$suffix.service"; then
+        ynh_print_warn "$app$suffix.service is running, stopping it"
+        systemctl stop "$app$suffix.service" || true
+    fi
+done
 
 #=================================================
 # ENSURE DOWNWARD COMPATIBILITY
@@ -48,6 +59,45 @@ fi
 #         sed -i "/Host ${server}/,+6d" "/root/.ssh/config" -i || true
 #     fi
 # fi
+
+# Keep schedules that were changed directly in the timer files (by hand):
+# the timers are regenerated from the settings further down.
+for suffix in "${systemd_services_suffixes[@]}"; do
+    timer_file="/etc/systemd/system/$app$suffix.timer"
+    setting_key="${suffix#_}${suffix:+_}on_calendar"
+    if [ -f "$timer_file" ]; then
+        current_calendar=$(sed -n 's/^OnCalendar=//p' "$timer_file" | head -n 1)
+        if [[ -n "$current_calendar" && "$current_calendar" != "$(ynh_app_setting_get --key="$setting_key")" ]]; then
+            ynh_print_info "Keeping the current schedule of $app$suffix.timer: $current_calendar"
+            ynh_app_setting_set --key="$setting_key" --value="$current_calendar"
+        fi
+    fi
+done
+
+# Migrate from restic_b2_ynh (settings b2_repo, b2_id, b2_key) to the generic
+# repository setting + .env file. Old repositories were b2:<bucket>:/<name>,
+# which is exactly "${repository}/<name>" with repository=b2:<bucket>:
+b2_repo=$(ynh_app_setting_get --key=b2_repo)
+if [[ -n "$b2_repo" ]]; then
+    ynh_script_progression "Migrating Backblaze B2 settings..."
+    if [[ -z "$(ynh_app_setting_get --key=repository)" ]]; then
+        ynh_app_setting_set --key=repository --value="b2:${b2_repo}:"
+    fi
+
+    env_file="$install_dir/.env"
+    if ! grep -q '^B2_ACCOUNT_KEY=' "$env_file" 2>/dev/null; then
+        b2_id=$(ynh_app_setting_get --key=b2_id)
+        b2_key=$(ynh_app_setting_get --key=b2_key)
+        touch "$env_file"
+        chmod 600 "$env_file"
+        sed -i '/^B2_ACCOUNT_ID=/d' "$env_file"
+        printf "B2_ACCOUNT_ID='%s'\nB2_ACCOUNT_KEY='%s'\n" "$b2_id" "$b2_key" >> "$env_file"
+    fi
+
+    ynh_app_setting_delete --key=b2_key
+    ynh_app_setting_delete --key=b2_id
+    ynh_app_setting_delete --key=b2_repo
+fi
 
 # Retrieve repository
 repository=$(ynh_app_setting_get --key=repository)
